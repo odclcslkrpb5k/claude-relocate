@@ -63,6 +63,9 @@ t_changes() { setup changes; r send other --no-launch; ready; git status >/dev/n
   ok "git status doesn't count as a change" [ -n "$(code)" ]
   echo more > late.txt; no "a new file blocks cleaning" "changed after the copy: late.txt" plan other; rm late.txt
   echo more >> data/results; no "a changed ignored file blocks cleaning" "data/results" plan other; }
+t_by_hand() { setup hand; r send other --no-launch; ready  # detached: no Claude process above it to hide the script's own children
+  cd /; (cd "$P" && setsid "$SCRIPT" plan other > "$BOX/out" 2>&1 &); for _ in $(seq 40); do grep -qE '^Approval|NOT READY' "$BOX/out" && break; sleep .25; done; sleep .3
+  ok "works from a plain terminal, outside Claude" has '^Approval code'; }
 t_commits() { setup commits; r send other --no-launch; ready; rm -rf "$F/.git"; git init -q "$F"; no "missing commits block cleaning" "missing some commits" plan other; }
 t_corrupt() { setup corrupt; touch "$BOX/corrupt"; no "a corrupted copy is caught" "doesn't match" send other --no-launch
   ok "and leaves nothing there" [ -z "$(ls -A "$BOX/far/work")" ]; ok "and nothing changes here" grep -q dirty a.txt; }

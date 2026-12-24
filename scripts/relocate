@@ -87,7 +87,7 @@ builddirs() {  # topmost git-ignored folders that are certainly rebuildable
 }
 
 others() {  # processes working in the project, other than this session and its children
-  local skip=" " p q c n pid=$$ claude=
+  local skip=" " p q c n pid=$BASHPID claude=  # BASHPID: this runs in a subshell, which must skip itself too
   while [ "$pid" -gt 1 ] 2>/dev/null; do
     skip+="$pid "; [ -n "$claude" ] || ! is_claude "$pid" || claude=$pid
     pid=$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
