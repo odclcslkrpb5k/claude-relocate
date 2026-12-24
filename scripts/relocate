@@ -1,0 +1,301 @@
+#!/bin/bash
+# relocate: move a project and its Claude Code session to another machine.
+#
+#   relocate folders                      sort git-ignored folders for the skip list
+#   relocate check  HOST                  run every check, change nothing
+#   relocate send   HOST                  copy, verify, start the replacement session
+#   relocate status HOST                  what the replacement session has reported
+#   relocate plan   HOST                  list what cleaning up would delete
+#   relocate clean  HOST --approved CODE  delete exactly what that plan listed
+#   relocate finish HOST --session ID     send the last of this conversation
+#
+# Options: --project DIR   the project (default: the git repo you are in)
+#          --park          plan/clean: rename the project to NAME-x, don't delete it
+#          --no-launch     send: don't start Claude on HOST
+#
+# Runs on the machine being left. HOST is anything ssh accepts without a password.
+# The project goes to the same place under the home directory there.
+set -euo pipefail
+
+die()  { echo "relocate: $*" >&2; exit 1; }
+say()  { echo "==> $*"; }
+usage() { sed -n '2,18s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+
+CMD=${1:-}; [ $# -eq 0 ] || shift
+case $CMD in folders|check|send|status|plan|clean|finish) ;; -h|--help|help) usage ;; *) usage 1 >&2 ;; esac
+HOST=; PROJECT=; PARK=0; LAUNCH=1; CODE=; SESSION=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --project|--approved|--session) [ $# -ge 2 ] || die "$1 needs a value"
+      case $1 in --project) PROJECT=$2;; --approved) CODE=$2;; --session) SESSION=$2;; esac; shift ;;
+    --park) PARK=1 ;;
+    --no-launch) LAUNCH=0 ;;
+    -h|--help) usage ;;
+    -*) die "unknown option $1" ;;
+    *) [ -z "$HOST" ] || die "unexpected argument '$1'"; HOST=$1 ;;
+  esac; shift
+done
+if [ "$CMD" != folders ]; then
+  [[ $HOST =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] || die "give the destination host"
+fi
+
+# --- the project ------------------------------------------------------------
+[ -n "$PROJECT" ] || PROJECT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+[[ $PROJECT = /* && $PROJECT != *$'\n'* && /$PROJECT/ != */../* ]] || die "--project must be a plain absolute path"
+DIR=${PROJECT%/}; HOME_REAL=$(cd "$HOME" && pwd -P)
+if [ -d "$DIR" ]; then [ ! -L "$DIR" ] || die "$DIR is a symlink"; DIR=$(cd "$DIR" && pwd -P)
+elif [ "$CMD" != finish ]; then die "no such project: $DIR"; fi
+case $DIR in "$HOME_REAL"/?*) REL=${DIR#"$HOME_REAL"/} ;; *) die "$DIR isn't inside your home directory" ;; esac
+[[ $REL != .* ]] || die "$DIR is a hidden folder, not a project"
+KEY=$(printf %s "$DIR" | sed 's/[^A-Za-z0-9]/-/g')          # Claude Code's name for it
+STATE=$HOME/.claude/projects/$KEY
+REC=${XDG_STATE_HOME:-$HOME/.local/state}/relocate/$KEY     # our own record of the move
+NAME=$(basename "$DIR" | sed 's/[^A-Za-z0-9_-]/-/g')
+NOTES=$DIR/.relocate
+SSH=${RELOCATE_SSH:-ssh}; SSHOPT=(-o BatchMode=yes -o ConnectTimeout=8)
+EX=(); ID=${ID:-}
+
+# far 'script': runs it on HOST with $DIR, $STATE, $STAGE, $NAME, $ID set for that machine.
+far_raw() {
+  local s; s="set -euo pipefail; REL=$(printf %q "$REL"); NAME=$NAME; ID=$(printf %q "$ID"); $(declare -f manifest)"
+  s+='; EX=(); HOME_REAL=$(cd "$HOME" && pwd -P); DIR=$HOME_REAL/$REL; KEY=$(printf %s "$DIR" | sed "s/[^A-Za-z0-9]/-/g")
+    STATE=$HOME/.claude/projects/$KEY; STAGE=$(dirname "$DIR")/.relocate-incoming.$ID'$'\n'"$1"
+  "$SSH" "${SSHOPT[@]}" "$HOST" "bash -c $(printf %q "$s")"
+}
+far() { far_raw "$1" </dev/null; }
+
+manifest() {  # one line per file, folder and link under $1, minus EX, with content hashes
+  ( cd "$1"; p=(-path ./.relocate -prune -o); for e in "${EX[@]}"; do p+=(-path "./$e" -prune -o); done
+    find . "${p[@]}" ! -type s ! -path . -printf '%y %m %p -> %l\n' | LC_ALL=C sort
+    find . "${p[@]}" -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum )
+}
+settled() { grep -vE '^(f [0-7]+ \./\.git/(index|FETCH_HEAD) -> |[0-9a-f]{64}  \./\.git/(index|FETCH_HEAD)$)'; }  # files git rewrites just by looking
+
+builddirs() {  # topmost git-ignored folders that are certainly rebuildable
+  cd "$DIR"; [ -e .git ] || return 0
+  find . -path ./.git -prune -o -type d -name node_modules -print -prune \
+    -o -type f \( -name CACHEDIR.TAG -o -name pyvenv.cfg \) -print | LC_ALL=C sort | while IFS= read -r f; do
+    d=${f%/*}
+    case $f in
+      */node_modules) d=$f; [ -f "${f%/*}/package.json" ] || continue ;;
+      */CACHEDIR.TAG) grep -q 'created by cargo' "$f" || continue
+        ! find "$d" -mindepth 1 -maxdepth 1 -printf '%f\n' | grep -qvxE 'debug|release|tmp|doc|package|criterion|build|flycheck[0-9]*|CACHEDIR\.TAG|\.rustc_info\.json|\.rustdoc_fingerprint\.json|\.cargo-lock|[a-z0-9_]+-(unknown|pc|apple)-[a-z0-9-]+' || continue ;;
+    esac
+    [ "$d" != . ] && [ ! -L "$d" ] && git check-ignore -q -- "$d" && [ -z "$(git ls-files -- "$d" | head -1)" ] || continue
+    printf '%s\n' "${d#./}"
+  done | LC_ALL=C sort -u | awk '{for(i=1;i<=n;i++) if(index($0"/",k[i]"/")==1) next; k[++n]=$0; print}'
+}
+
+others() {  # processes working in the project, other than this session and its children
+  local skip=" " p q c n pid=$$ claude=
+  while [ "$pid" -gt 1 ] 2>/dev/null; do
+    skip+="$pid "; [ -n "$claude" ] || ! is_claude "$pid" || claude=$pid
+    pid=$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || echo 0)
+  done
+  for p in /proc/[0-9]*; do
+    c=$(readlink "$p/cwd" 2>/dev/null) || continue; p=${p#/proc/}
+    case $c/ in "$DIR"/*) ;; *) continue ;; esac
+    [[ $skip != *" $p "* ]] || continue
+    q=$p; while [ -n "$claude" ] && [ "${q:-0}" -gt 1 ] && [ "$q" != "$claude" ]; do q=$(awk '/^PPid:/{print $2}' "/proc/$q/status" 2>/dev/null || echo 0); done
+    [ -z "$claude" ] || [ "$q" != "$claude" ] || continue
+    if is_claude "$p"; then n=claude; else n=$(cat "/proc/$p/comm" 2>/dev/null) || continue; fi
+    echo "$n (pid $p)"
+  done
+}
+is_claude() {  # background agents are named by version number, so look at the program too
+  [ "$(cat "/proc/$1/comm" 2>/dev/null)" = claude ] && return 0
+  case $(readlink "/proc/$1/exe" 2>/dev/null) in */claude/versions/*) return 0 ;; esac; return 1
+}
+
+load_excludes() {
+  local e; [ -f "$NOTES/exclude" ] || return 0
+  while IFS= read -r e || [ -n "$e" ]; do
+    e=${e%$'\r'}; e=${e#./}; while [[ $e == */ ]]; do e=${e%/}; done
+    [[ -z $e || $e == \#* ]] && continue
+    [[ $e != /* && /$e/ != */../* && /$e/ != */./* && $e != .git && $e != .git/* && $e != .relocate* && $e != *[\*\?\[\]\\]* ]] \
+      || die "bad line in .relocate/exclude: '$e' (use plain paths inside the project)"
+    [ -e "$DIR/$e" ] || continue
+    [ -d "$DIR/.git" ] || die "only git projects can skip folders"
+    ( cd "$DIR"; git check-ignore -q -- "$e" ) || die "in .relocate/exclude, not git-ignored: $e"
+    [ -z "$(cd "$DIR"; git ls-files -- "$e" | head -1)" ] || die "in .relocate/exclude, holds tracked files: $e"
+    EX+=("$e")
+  done < "$NOTES/exclude"
+}
+unsure() {  # skipped folders that aren't recognised build output
+  local b e d ok; [ ${#EX[@]} -gt 0 ] || return 0; b=$(builddirs)
+  for e in "${EX[@]}"; do ok=0
+    while IFS= read -r d; do [ -z "$d" ] || case $e/ in "$d"/*) ok=1 ;; esac; done <<<"$b"
+    [ $ok = 1 ] || echo "$e"
+  done
+}
+mb() { du -sm -- "$1" 2>/dev/null | cut -f1; }
+
+# --- folders ----------------------------------------------------------------
+if [ "$CMD" = folders ]; then
+  mkdir -p "$NOTES"; echo '*' > "$NOTES/.gitignore"
+  [ -d "$DIR/.git" ] || { echo "Not a git repo: everything will be copied."; exit 0; }
+  B=$(builddirs); SZ=$(while IFS= read -r d; do [ -z "$d" ] || printf '%s\t%s\n' "$(mb "$DIR/$d")" "$d"; done <<<"$B")
+  echo "Recognised build output, safe to skip (50 MB and up):"
+  while IFS=$'\t' read -r m d; do [ -z "$d" ] || [ "$m" -lt 50 ] || echo "  $d ($m MB)"; done <<<"$SZ"
+  echo "CHECK FIRST: git-ignored, but may hold data that can't be rebuilt (50 MB and up):"
+  cd "$DIR"; git ls-files -z --others --ignored --exclude-standard --directory | while IFS= read -r -d '' p; do
+    p=${p%/}; [ -d "$p" ] && [ "$p" != .relocate ] || continue
+    ! grep -qxF -- "$p" <<<"$B" || continue
+    in=$(P="$p/" awk -F'\t' 'index($2,ENVIRON["P"])==1{s+=$1} END{print s+0}' <<<"$SZ"); m=$(( $(mb "$p") - in ))
+    [ "$m" -lt 50 ] || echo "  $p ($m MB$([ "$in" -eq 0 ] || echo ', not counting the build output inside it'))"
+  done
+  if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
+    echo "Docker containers that use this folder:"
+    docker ps -aq | xargs -r docker inspect --format '{{.Name}}|{{.Config.Image}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{range .Mounts}}{{.Source}};{{end}}' \
+      | awk -F'|' -v d="$DIR" '{hit=($3==d||index($3,d"/")==1); n=split($4,m,";"); for(i=1;i<=n;i++) if(m[i]==d||index(m[i],d"/")==1) hit=1; if(hit) print "  "substr($1,2)" (image "$2")"}'
+  fi
+  exit 0
+fi
+
+# --- finish: the conversation itself, after the project may already be gone --
+if [ "$CMD" = finish ]; then
+  [[ $SESSION =~ ^[A-Za-z0-9-]{8,}$ ]] || die "--session needs this session's ID"
+  [ -f "$STATE/$SESSION.jsonl" ] || die "no transcript for session $SESSION"
+  K=$(far 'mkdir -p "$STATE"; echo "$KEY"'); S=("$STATE/$SESSION.jsonl"); [ ! -d "$STATE/$SESSION" ] || S+=("$STATE/$SESSION")
+  rsync -a -e "$SSH ${SSHOPT[*]}" -- "${S[@]}" "$HOST:.claude/projects/$K/"
+  say "this conversation is up to date on $HOST"; exit 0
+fi
+
+far true || die "can't ssh to $HOST without a password. Set up a key for it first."
+[ "$(far 'echo "$(cat /etc/machine-id 2>/dev/null) $HOME_REAL"')" != "$(cat /etc/machine-id 2>/dev/null) $HOME_REAL" ] || die "$HOST is this machine"
+
+# --- status -----------------------------------------------------------------
+if [ "$CMD" = status ]; then
+  [ -f "$REC/id" ] && [ "$(cat "$REC/host")" = "$HOST" ] || die "nothing has been sent to $HOST"
+  ID=$(cat "$REC/id")
+  far 'n="$DIR/.relocate"; if [ "$(cat "$n/ready" 2>/dev/null)" = "$ID" ]; then echo READY
+    elif [ -s "$n/needs.md" ]; then echo "NEEDS SOMETHING:"; cat "$n/needs.md"
+    else echo WAITING; screen -ls 2>/dev/null | grep -q "[0-9]\.$NAME[[:space:]]" || echo "(its screen session is not running)"; fi'
+  exit 0
+fi
+
+# --- check and send ---------------------------------------------------------
+if [ "$CMD" = check ] || [ "$CMD" = send ]; then
+  load_excludes
+  O=$(others); ! grep -q '^claude ' <<<"$O" || die "another Claude session is open in this project: $(grep '^claude ' <<<"$O" | xargs)"
+  [ ! -f "$DIR/.git" ] || die "this is a git worktree; move the main checkout"
+  if [ -d "$DIR/.git" ]; then
+    W=$(git -C "$DIR" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r w; do case $w/ in "$DIR"/*) ;; *) echo "  $w" ;; esac; done)
+    [ -z "$W" ] || die "these git worktrees are outside the project and would be left behind:"$'\n'"$W"
+  fi
+  [ -s "$NOTES/handoff.md" ] || die "write .relocate/handoff.md first"
+  [ -n "$(find "$NOTES/handoff.md" -mmin -1440)" ] || die ".relocate/handoff.md is over a day old; bring it up to date"
+  far '[ ! -e "$DIR" ] && [ ! -L "$DIR" ]' || die "$REL already exists on $HOST"
+  far 'command -v rsync sha256sum tar >/dev/null' || die "$HOST needs rsync, tar and sha256sum"
+  if [ $LAUNCH = 1 ]; then
+    far 'bash -lc "command -v claude && command -v screen" >/dev/null' || die "$HOST needs claude and screen"
+    far '! screen -ls 2>/dev/null | grep -q "[0-9]\.$NAME[[:space:]]"' || die "$HOST already has a screen session called $NAME"
+  fi
+  X=(); for e in "${EX[@]}"; do X+=(--exclude="./$e"); done
+  NEED=$(( $(cd "$DIR"; du -sm "${X[@]}" . | cut -f1) + $([ -d "$STATE" ] && mb "$STATE" || echo 0) ))
+  FREE=$(far 'df -Pm "$HOME" | awk "NR==2{print \$4}"')
+  [ $((NEED + 2048)) -lt "$FREE" ] || die "needs $NEED MB plus 2 GB spare on $HOST, which has $FREE MB free"
+
+  say "$REL -> $HOST: about $NEED MB to copy, $FREE MB free there"
+  echo "    skipping: ${EX[*]:-nothing}"
+  U=$(unsure); [ -z "$U" ] || { echo "    WARNING, skipped but not recognised as build output:"; while IFS= read -r e; do echo "      $e ($(mb "$DIR/$e") MB)"; done <<<"$U"; }
+  [ -z "$O" ] || { echo "    still running here, and won't move:"; sed 's/^/      /' <<<"$O"; }
+  [ "$(far 'echo "$HOME_REAL"')" = "$HOME_REAL" ] || echo "    NOTE: the home directory has a different path there; absolute paths in the project will break"
+  if [ -d "$DIR/.git" ] && R=$(git -C "$DIR" remote get-url origin 2>/dev/null) && [[ $R != *://*:*@* && $R != /* && $R != .* ]]; then
+    far "GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND='ssh -o BatchMode=yes' timeout 20 git ls-remote $(printf %q "$R") HEAD >/dev/null 2>&1" \
+      || echo "    NOTE: $HOST can't read the git remote 'origin'; it may need a key, a login or an https address"
+  fi
+  [ "$CMD" = send ] || { say "checks passed, nothing changed"; exit 0; }
+
+  ID=$(date +%Y%m%d-%H%M%S)-$RANDOM$RANDOM; T=$(mktemp -d); SWITCHED=0
+  undo() { local rc=$?; rm -rf -- "$T"; [ $rc -eq 0 ] && return
+    if [ $SWITCHED = 0 ]; then far 'rm -rf -- "$STAGE"' || true; echo "relocate: failed; nothing here has changed, and $HOST has no partial copy in place" >&2
+    else echo "relocate: the project reached $HOST, but a later step failed. Nothing here was deleted." >&2; fi; }
+  trap undo EXIT; trap 'exit 130' INT TERM
+  rm -f -- "$NOTES/ready" "$NOTES/needs.md"
+  say "copying the project"
+  ( cd "$DIR"; tar --anchored --no-wildcards "${X[@]}" -cf - . ) | far_raw 'mkdir -p -- "$STAGE"; tar -xpf - -C "$STAGE"'
+  say "verifying every file"
+  manifest "$DIR" > "$T/here" & P1=$!; far 'manifest "$STAGE"' > "$T/there" & P2=$!
+  wait $P1; wait $P2
+  cmp -s "$T/here" "$T/there" && { [ -s "$T/here" ] || [ -z "$(ls -A "$DIR" | grep -vx .relocate)" ]; } \
+    || die "the copy doesn't match (did something change during the copy?)"
+  far '[ ! -e "$DIR" ]; mv -T -- "$STAGE" "$DIR"'; SWITCHED=1
+  mkdir -p "$REC"; settled < "$T/here" > "$REC/manifest"; echo "$ID" > "$REC/id"; echo "$HOST" > "$REC/host"
+  MEM=
+  if [ -d "$STATE" ]; then
+    say "copying Claude history"
+    K=$(far 'mkdir -p "$STATE"; echo "$KEY"'); BK=$(far 'echo "$HOME/.claude/relocate-backups/$KEY.$ID"')
+    rsync -a --checksum --backup --backup-dir="$BK" -e "$SSH ${SSHOPT[*]}" -- "$STATE/" "$HOST:.claude/projects/$K/"
+    MEM=$(far 'b="$HOME/.claude/relocate-backups/$KEY.$ID"; [ ! -d "$b/memory" ] || echo "$b/memory"')
+    far 'b="$HOME/.claude/relocate-backups/$KEY.$ID"; [ ! -d "$b" ] || echo "    replaced older history there; previous copies are in $b"'
+  fi
+  say "the project is on $HOST; the copy here is untouched"
+  [ $LAUNCH = 1 ] || exit 0
+
+  LAST=$( [ ! -d "$STATE" ] || find "$STATE" -maxdepth 1 -name '*.jsonl' -printf '%T@ %f\n' | sort -rn | sed -n '1s/^[^ ]* //p')
+  MSG="This project has just been moved here from another machine, and you are the session taking over. The old session is waiting for you to confirm that nothing is missing, and will then delete its copy. "
+  MSG+="Read .relocate/handoff.md first. "
+  [ -z "$LAST" ] || MSG+="The old transcript is $LAST, in this project's folder under ~/.claude/projects; search it for detail, but don't read it whole. "
+  [ ${#EX[@]} -eq 0 ] || MSG+="These folders were deliberately not copied: ${EX[*]}. "
+  [ -z "$MEM" ] || MSG+="This machine had older memory files that were replaced; compare $MEM with the current memory folder and merge in anything lost. "
+  MSG+="Check that the tools, services and data this project needs are here, then build it and run its tests. Don't install anything, push, or start new work without asking. "
+  MSG+="If something is missing that the old machine could supply, write what and why to .relocate/needs.md. When it's all here, delete needs.md if you made one, and write exactly this one line to .relocate/ready: $ID . Only do that if you really checked, because it allows the original to be deleted. Then say where we left off."
+  RUN="cd $(printf %q "$REL") && claude --remote-control $NAME $(printf %q "$MSG"); exec bash -l"
+  far "cd; TERM=xterm-256color screen -U -dmS \"\$NAME\" bash -lc $(printf %q "$RUN"); sleep 2; screen -ls | grep -q \"[0-9]\\.\$NAME[[:space:]]\"" \
+    || die "the replacement session didn't start on $HOST"
+  say "the replacement session is starting. The user must attach once to trust the folder:"
+  echo "    ssh -t $HOST screen -r $NAME"
+  exit 0
+fi
+
+# --- plan and clean ---------------------------------------------------------
+[ -f "$REC/id" ] && [ "$(cat "$REC/host")" = "$HOST" ] || die "nothing has been sent to $HOST"
+ID=$(cat "$REC/id"); load_excludes
+STOP=()
+[ "$(far 'cat "$DIR/.relocate/ready" 2>/dev/null || true')" = "$ID" ] || STOP+=("the replacement session hasn't confirmed that it has everything")
+O=$(others); [ -z "$O" ] || STOP+=("still running in the project: $(paste -sd, <<<"$O")")
+T=$(mktemp -d); trap 'rm -rf -- "$T"' EXIT
+manifest "$DIR" | settled > "$T/now"
+cmp -s "$T/now" "$REC/manifest" || STOP+=("files here changed after the copy: $(diff "$REC/manifest" "$T/now" | sed -nE 's/^[<>] ([0-9a-f]{64}  |[a-z] [0-7]+ )\.\/(.*)/\2/p' | sed 's/ -> $//' | sort -u | sed -n 1,5p | paste -sd, || true)")
+if [ -d "$DIR/.git" ]; then
+  TIPS=$(git -C "$DIR" for-each-ref --format='%(objectname)'; git -C "$DIR" rev-parse -q --verify HEAD || true)
+  far "cd \"\$DIR\"; for o in $(sort -u <<<"$TIPS" | xargs); do git cat-file -e \$o || exit 1; done" 2>/dev/null || STOP+=("$HOST is missing some commits that exist here")
+elif [ $PARK = 0 ]; then STOP+=("not a git repo, so it can only be parked (--park)"); fi
+if [ $PARK = 0 ]; then
+  F=$(find "$DIR" ! -user "$(id -u)" -print 2>/dev/null | sed -n 1,3p | paste -sd, || true); [ -z "$F" ] || STOP+=("some files belong to another user, so deleting would fail part-way: $F")
+  ! awk '{print $5}' /proc/self/mountinfo | grep -qF -- "$DIR" || STOP+=("something is mounted inside the project")
+else [ ! -e "$DIR-x" ] || STOP+=("$DIR-x already exists"); fi
+
+ITEMS=()   # "kind name", from .relocate/docker: only what the session listed, never a prune
+if [ -s "$NOTES/docker" ]; then
+  while read -r k n rest || [ -n "${k:-}" ]; do
+    [[ -z ${k:-} || $k == \#* ]] && continue
+    [[ $k =~ ^(container|image|volume|network)$ && $n =~ ^[A-Za-z0-9][A-Za-z0-9_./:@-]*$ && -z ${rest:-} ]] || die "bad line in .relocate/docker: '$k ${n:-} ${rest:-}'"
+    if docker "$k" inspect "$n" >/dev/null 2>&1; then ITEMS+=("$k $n"); fi
+  done < "$NOTES/docker"
+fi
+{ for k in container image network; do for i in "${ITEMS[@]}"; do [ "${i%% *}" != $k ] || echo "DELETE docker $i"; done; done
+  for i in "${ITEMS[@]}"; do [ "${i%% *}" != volume ] || echo "DELETE docker $i  <- may hold data"; done
+  U=$(unsure); if [ $PARK = 0 ]; then [ -z "$U" ] || sed 's/^/ONLY COPY, will be lost: /' <<<"$U"; echo "DELETE folder $DIR"
+  else echo "RENAME folder $DIR to $DIR-x"; fi; } > "$T/plan"
+WANT=$( { echo "$ID"; cat "$T/plan"; } | sha256sum | cut -c1-10)
+
+if [ "$CMD" = plan ]; then
+  cat "$T/plan"; echo "($(mb "$DIR") MB in the folder. Claude's history for it stays on this machine.)"
+  if [ ${#STOP[@]} -gt 0 ]; then echo "NOT READY:"; printf '  - %s\n' "${STOP[@]}"; exit 1; fi
+  echo "Approval code: $WANT"; exit 0
+fi
+[ ${#STOP[@]} -eq 0 ] || { echo "relocate: refusing to clean up:" >&2; printf '  - %s\n' "${STOP[@]}" >&2; exit 1; }
+[ -n "$CODE" ] || die "show the user the plan first, then pass its code with --approved"
+[ "$CODE" = "$WANT" ] || die "the plan has changed since it was approved; run 'plan' and ask again"
+cd /; LEFT=0
+for k in container image network volume; do for i in "${ITEMS[@]}"; do
+  [ "${i%% *}" = $k ] || continue; n=${i#* }
+  if [ $k = container ]; then docker stop "$n" >/dev/null 2>&1 || true; fi
+  if docker $k rm "$n" >/dev/null 2>"$T/err"; then echo "deleted docker $i"; else echo "kept docker $i: $(head -1 "$T/err")"; LEFT=1; fi
+done; done
+if [ $PARK = 1 ]; then mv -T -n -- "$DIR" "$DIR-x"; [ ! -e "$DIR" ] || die "couldn't rename $DIR"; echo "renamed to $DIR-x"
+else rm -rf --one-file-system -- "$DIR"; echo "deleted $DIR"; fi
+rm -f -- "$REC/id" "$REC/host" "$REC/manifest"; rmdir "$REC" 2>/dev/null || true
+[ $LEFT = 0 ] || echo "Some Docker items were kept, most likely because something else uses them."

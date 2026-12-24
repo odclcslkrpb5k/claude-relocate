@@ -1,0 +1,7 @@
+{
+  "name": "relocate",
+  "version": "0.1.0",
+  "description": "Move a project and its Claude Code session to another machine: verified copy, a replacement session that confirms it has everything, then an approved clean-up of the original.",
+  "author": { "name": "Robert Bullock" },
+  "keywords": ["migration", "sessions", "ssh", "screen"]
+}

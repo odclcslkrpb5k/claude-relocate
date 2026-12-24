@@ -1,0 +1,15 @@
+{
+  "name": "relocate",
+  "owner": { "name": "Robert Bullock" },
+  "metadata": { "description": "Move a project and its Claude Code session to another machine." },
+  "plugins": [
+    {
+      "name": "relocate",
+      "source": "./",
+      "description": "A skill the session being moved runs on itself, with a script that verifies the copy and refuses unsafe deletion.",
+      "version": "0.1.0",
+      "category": "development",
+      "keywords": ["migration", "sessions", "ssh", "screen"]
+    }
+  ]
+}
