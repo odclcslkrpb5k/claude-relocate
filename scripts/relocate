@@ -218,7 +218,7 @@ if [ "$CMD" = check ] || [ "$CMD" = send ]; then
   say "verifying every file"
   manifest "$DIR" > "$T/here" & P1=$!; far 'manifest "$STAGE"' > "$T/there" & P2=$!
   wait $P1; wait $P2
-  cmp -s "$T/here" "$T/there" && { [ -s "$T/here" ] || [ -z "$(ls -A "$DIR" | grep -vx .relocate)" ]; } \
+  cmp -s "$T/here" "$T/there" && { [ -s "$T/here" ] || [ -z "$(find "$DIR" -mindepth 1 -maxdepth 1 ! -name .relocate)" ]; } \
     || die "the copy doesn't match (did something change during the copy?)"
   far '[ ! -e "$DIR" ]; mv -T -- "$STAGE" "$DIR"'; SWITCHED=1
   mkdir -p "$REC"; settled < "$T/here" > "$REC/manifest"; echo "$ID" > "$REC/id"; echo "$HOST" > "$REC/host"
